@@ -5,9 +5,9 @@
 //!   Space        play / pause (plays the selected range)
 //!   Left/Right   step one frame (Shift: one second)
 //!   I / O        set start / end point at the current position
-//!   Ctrl+C       write the result to a new file, print its name, exit
-//!                (works in the window and in the terminal)
-//!   Closing the window quits without writing anything.
+//!   Ctrl+W       write the result to a new file, print its name, exit
+//!   Ctrl+C       exit without writing anything (in the window or the terminal);
+//!                closing the window does the same
 //!
 //! Needs ffmpeg, ffprobe and (for sound) ffplay in $PATH: apt install ffmpeg
 
@@ -17,7 +17,7 @@ use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -62,9 +62,24 @@ fn quit(code: i32) -> ! {
     extern "C" {
         fn _exit(code: i32) -> !;
     }
+    signal(&DECODER, 9);
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
     unsafe { _exit(code) }
+}
+
+/// Process ids of the running preview decoder and of the ffmpeg writing the result.
+static DECODER: AtomicI32 = AtomicI32::new(0);
+static WRITER: AtomicI32 = AtomicI32::new(0);
+
+fn signal(pid: &AtomicI32, sig: i32) {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    let pid = pid.load(Ordering::SeqCst);
+    if pid > 0 {
+        unsafe { kill(pid, sig) };
+    }
 }
 
 fn die(msg: &str) -> ! {
@@ -72,13 +87,14 @@ fn die(msg: &str) -> ! {
     quit(1);
 }
 
-/// State shared between the window and the Ctrl+C handler.
+/// State shared between the window, the writer thread and the Ctrl+C handler.
 struct Shared {
     info: Arc<Info>,
     copy: bool,
     outcome: Mutex<Outcome>,
     audio: Mutex<Option<Proc>>,
     writing: AtomicBool,
+    aborted: AtomicBool,
 }
 
 /// Write the file, print its name and exit. Runs outside the UI thread, so it
@@ -89,9 +105,21 @@ fn finish(sh: &Shared) {
     }
     *sh.audio.lock().unwrap() = None;
     let o = *sh.outcome.lock().unwrap();
-    let out = export(&sh.info, &o, sh.copy);
+    let out = export(&sh.info, &o, sh.copy, &sh.aborted);
     println!("{}", out.display());
     quit(0);
+}
+
+/// Exit without writing. If a write is already in progress, stop it; the
+/// writer thread then removes the partial file and exits.
+fn abort(sh: &Shared) {
+    sh.aborted.store(true, Ordering::SeqCst);
+    *sh.audio.lock().unwrap() = None;
+    if sh.writing.load(Ordering::SeqCst) {
+        signal(&WRITER, 15);
+    } else {
+        quit(1);
+    }
 }
 
 fn probe(path: &Path) -> Info {
@@ -169,7 +197,9 @@ fn decoder(info: &Info, dw: u32, dh: u32, t: f64, single: bool) -> Option<Proc> 
     c.args(["-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped());
-    c.spawn().ok().map(Proc)
+    let p = c.spawn().ok().map(Proc);
+    DECODER.store(p.as_ref().map_or(0, |p| p.0.id() as i32), Ordering::SeqCst);
+    p
 }
 
 fn worker(info: Arc<Info>, dw: u32, dh: u32, rx: Receiver<Cmd>, tx: SyncSender<Msg>, ctx: egui::Context) {
@@ -218,6 +248,7 @@ fn worker(info: Arc<Info>, dw: u32, dh: u32, rx: Receiver<Cmd>, tx: SyncSender<M
                     let mut data = vec![0u8; size];
                     let mut out = p.0.stdout.take().unwrap();
                     let ok = out.read_exact(&mut data).is_ok();
+                    DECODER.store(0, Ordering::SeqCst);
                     drop(p); // kill before closing the pipe, so ffmpeg does not complain
                     drop(out);
                     if ok {
@@ -253,6 +284,7 @@ fn worker(info: Arc<Info>, dw: u32, dh: u32, rx: Receiver<Cmd>, tx: SyncSender<M
                         Ok(()) => {}
                     }
                 }
+                DECODER.store(0, Ordering::SeqCst);
                 drop(p); // kill before the pipe closes
             }
         }
@@ -588,7 +620,11 @@ impl eframe::App for App {
             i.events.iter().any(|e| matches!(e, egui::Event::Copy))
                 || (i.modifiers.ctrl && i.key_pressed(Key::C))
         });
-        if ctrl_c && !self.shared.writing.load(Ordering::SeqCst) {
+        if ctrl_c {
+            abort(&self.shared);
+        }
+        let ctrl_w = ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::W));
+        if ctrl_w && !self.shared.writing.load(Ordering::SeqCst) {
             self.publish();
             let sh = self.shared.clone();
             std::thread::spawn(move || finish(&sh));
@@ -617,7 +653,7 @@ impl eframe::App for App {
             });
             let (w, h, x, y) = self.crop_pixels();
             ui.label(format!(
-                "{}    cut {} – {} ({})    crop {w}x{h}+{x}+{y}    Space: play   Left/Right: frame   I/O: mark   Ctrl+C: write and exit",
+                "{}    cut {} – {} ({})    crop {w}x{h}+{x}+{y}    Space: play   Left/Right: frame   I/O: mark   Ctrl+W: write and exit   Ctrl+C: quit",
                 fmt(self.pos), fmt(self.start), fmt(self.end), fmt(self.end - self.start),
             ));
             ui.add_space(2.0);
@@ -645,7 +681,7 @@ fn new_name(src: &Path, ext: &str) -> PathBuf {
     unreachable!()
 }
 
-fn export(info: &Info, o: &Outcome, copy: bool) -> PathBuf {
+fn export(info: &Info, o: &Outcome, copy: bool, aborted: &AtomicBool) -> PathBuf {
     let (w, h, x, y) = o.crop;
     let cropped = (w, h) != (info.w, info.h);
     let half_frame = 0.5 / info.fps;
@@ -689,8 +725,22 @@ fn export(info: &Info, o: &Outcome, copy: bool) -> PathBuf {
     }
     let out = new_name(&info.path, &ext);
     c.arg(&out).stdin(Stdio::null()).stdout(Stdio::null());
-    let ok = c.status().map(|s| s.success()).unwrap_or(false);
-    if !ok {
+    let ok = match c.spawn() {
+        Ok(mut child) => {
+            WRITER.store(child.id() as i32, Ordering::SeqCst);
+            if aborted.load(Ordering::SeqCst) {
+                let _ = child.kill();
+            }
+            let status = child.wait();
+            WRITER.store(0, Ordering::SeqCst);
+            status.map(|s| s.success()).unwrap_or(false)
+        }
+        Err(e) => {
+            eprintln!("vtrim: cannot run ffmpeg: {e}");
+            false
+        }
+    };
+    if !ok || aborted.load(Ordering::SeqCst) {
         let _ = std::fs::remove_file(&out);
         die("writing failed or was interrupted; nothing written");
     }
@@ -707,7 +757,8 @@ fn main() {
                 println!(
                     "Usage: vtrim [--copy] VIDEO\n\n\
                      Space play/pause, Left/Right step a frame (Shift: 1 s), I/O set start/end,\n\
-                     Ctrl+C write the result to a new file and print its name.\n\n\
+                     Ctrl+W write the result to a new file, print its name and exit,\n\
+                     Ctrl+C exit without writing.\n\n\
                      --copy   when not cropping, cut without re-encoding (fast and lossless,\n\
                      \x20        but the start snaps to a keyframe)"
                 );
@@ -733,6 +784,7 @@ fn main() {
         outcome: Mutex::new(Outcome { start: 0.0, end: info.duration, crop: (info.w, info.h, 0, 0) }),
         audio: Mutex::new(None),
         writing: AtomicBool::new(false),
+        aborted: AtomicBool::new(false),
     });
     let (cmd_tx, cmd_rx) = mpsc::channel();
     let (frame_tx, frame_rx) = mpsc::sync_channel(4);
@@ -750,13 +802,9 @@ fn main() {
         &title,
         options,
         Box::new(move |cc| {
-            let ctx = cc.egui_ctx.clone();
             let sh = shared2.clone();
             // Ctrl+C in the terminal does the same as Ctrl+C in the window.
-            let _ = ctrlc::set_handler(move || {
-                ctx.request_repaint();
-                finish(&sh);
-            });
+            let _ = ctrlc::set_handler(move || abort(&sh));
             let (i, ctx) = (info2.clone(), cc.egui_ctx.clone());
             std::thread::spawn(move || worker(i, dw, dh, cmd_rx, frame_tx, ctx));
             let mut app = App {
