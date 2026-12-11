@@ -1,0 +1,15 @@
+[package]
+name = "vtrim"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+resolver = "3"
+description = "Cut the start/end off a video and optionally crop it"
+
+[dependencies]
+eframe = "0.31"
+ctrlc = "3"
+
+[profile.release]
+opt-level = 2
+strip = true
