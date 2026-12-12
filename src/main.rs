@@ -1,11 +1,11 @@
 //! vtrim - cut the start/end off a video and optionally crop it.
 //!
-//! Usage: vtrim [--copy] VIDEO
+//! Usage: vtrim [--copy] INPUT OUTPUT
 //!
 //!   Space        play / pause (plays the selected range)
 //!   Left/Right   step one frame (Shift: one second)
 //!   I / O        set start / end point at the current position
-//!   Ctrl+W       write the result to a new file, print its name, exit
+//!   Ctrl+W       write the result to OUTPUT and exit
 //!   Ctrl+C       exit without writing anything (in the window or the terminal);
 //!                closing the window does the same
 //!
@@ -90,6 +90,7 @@ fn die(msg: &str) -> ! {
 /// State shared between the window, the writer thread and the Ctrl+C handler.
 struct Shared {
     info: Arc<Info>,
+    out: PathBuf,
     copy: bool,
     outcome: Mutex<Outcome>,
     audio: Mutex<Option<Proc>>,
@@ -97,7 +98,7 @@ struct Shared {
     aborted: AtomicBool,
 }
 
-/// Write the file, print its name and exit. Runs outside the UI thread, so it
+/// Write the file and exit. Runs outside the UI thread, so it
 /// does not depend on the window being visible or the event loop being awake.
 fn finish(sh: &Shared) {
     if sh.writing.swap(true, Ordering::SeqCst) {
@@ -105,8 +106,7 @@ fn finish(sh: &Shared) {
     }
     *sh.audio.lock().unwrap() = None;
     let o = *sh.outcome.lock().unwrap();
-    let out = export(&sh.info, &o, sh.copy, &sh.aborted);
-    println!("{}", out.display());
+    export(&sh.info, &o, &sh.out, sh.copy, &sh.aborted);
     quit(0);
 }
 
@@ -667,33 +667,20 @@ impl eframe::App for App {
 
 // --- writing the result ----------------------------------------------------
 
-fn new_name(src: &Path, ext: &str) -> PathBuf {
-    let stem = src.with_extension("");
-    for n in 1.. {
-        let mut name: OsString = stem.clone().into_os_string();
-        name.push(if n == 1 { "-cut".to_string() } else { format!("-cut-{n}") });
-        name.push(ext);
-        let p = PathBuf::from(name);
-        if !p.exists() {
-            return p;
-        }
-    }
-    unreachable!()
+fn ext_of(p: &Path) -> String {
+    p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default()
 }
 
-fn export(info: &Info, o: &Outcome, copy: bool, aborted: &AtomicBool) -> PathBuf {
+fn export(info: &Info, o: &Outcome, out: &Path, copy: bool, aborted: &AtomicBool) {
     let (w, h, x, y) = o.crop;
     let cropped = (w, h) != (info.w, info.h);
     let half_frame = 0.5 / info.fps;
     let (cut_start, cut_end) = (o.start > half_frame, o.end < info.duration - half_frame);
-    let mut ext = info
-        .path
-        .extension()
-        .map(|e| format!(".{}", e.to_string_lossy().to_lowercase()))
-        .unwrap_or_default();
+    let ext = ext_of(out);
+    let same_container = ext == ext_of(&info.path);
 
     let mut c = Command::new("ffmpeg");
-    c.args(["-hide_banner", "-loglevel", "error", "-stats", "-nostdin"]);
+    c.args(["-hide_banner", "-loglevel", "error", "-stats", "-nostdin", "-y"]);
     if cut_start {
         c.args(["-ss", &format!("{:.3}", o.start)]);
     }
@@ -702,29 +689,34 @@ fn export(info: &Info, o: &Outcome, copy: bool, aborted: &AtomicBool) -> PathBuf
     }
     c.arg("-i").arg(&info.path).args(["-map", "0:v:0", "-map", "0:a?"]);
     let untouched = !cut_start && !cut_end && !cropped;
-    if untouched || (copy && !cropped) {
-        if ext.is_empty() {
-            ext = ".mkv".into();
-        }
+    if (copy && !cropped) || (untouched && same_container) {
         c.args(["-c", "copy"]);
     } else {
         if cropped {
             c.args(["-vf", &format!("crop={w}:{h}:{x}:{y}")]);
         }
-        if ext == ".webm" {
-            c.args(["-c:v", "libvpx-vp9", "-crf", "30", "-b:v", "0", "-c:a", "libopus"]);
-        } else {
-            if ![".mp4", ".m4v", ".mov", ".mkv"].contains(&ext.as_str()) {
-                ext = ".mkv".into();
+        // The output file's extension decides the format.
+        match ext.as_str() {
+            "webm" => {
+                c.args(["-c:v", "libvpx-vp9", "-crf", "30", "-b:v", "0", "-c:a", "libopus"]);
             }
-            c.args(["-c:v", "libx264", "-crf", "18", "-preset", "medium", "-c:a", "copy"]);
-            if ext != ".mkv" {
-                c.args(["-movflags", "+faststart"]);
+            "mp4" | "m4v" | "mov" | "mkv" => {
+                c.args(["-c:v", "libx264", "-crf", "18", "-preset", "medium"]);
+                // Keep the sound as it is unless the new container might not accept it.
+                c.args(["-c:a", if same_container || ext == "mkv" { "copy" } else { "aac" }]);
+                if ext != "mkv" {
+                    c.args(["-movflags", "+faststart"]);
+                }
             }
+            _ => {} // leave the choice of codecs to ffmpeg
         }
     }
-    let out = new_name(&info.path, &ext);
-    c.arg(&out).stdin(Stdio::null()).stdout(Stdio::null());
+    // Write to a temporary file next to the target, so an existing file is
+    // only replaced once the write has succeeded.
+    let mut name = OsString::from(format!(".vtrim-{}-", std::process::id()));
+    name.push(out.file_name().unwrap_or_default());
+    let tmp = out.with_file_name(name);
+    c.arg(&tmp).stdin(Stdio::null()).stdout(Stdio::null());
     let ok = match c.spawn() {
         Ok(mut child) => {
             WRITER.store(child.id() as i32, Ordering::SeqCst);
@@ -741,35 +733,50 @@ fn export(info: &Info, o: &Outcome, copy: bool, aborted: &AtomicBool) -> PathBuf
         }
     };
     if !ok || aborted.load(Ordering::SeqCst) {
-        let _ = std::fs::remove_file(&out);
+        let _ = std::fs::remove_file(&tmp);
         die("writing failed or was interrupted; nothing written");
     }
-    out
+    if let Err(e) = std::fs::rename(&tmp, out) {
+        let _ = std::fs::remove_file(&tmp);
+        die(&format!("cannot write {}: {e}", out.display()));
+    }
 }
 
 fn main() {
+    let usage = "usage: vtrim [--copy] INPUT OUTPUT";
     let mut copy = false;
-    let mut file = None;
+    let mut files = Vec::new();
     for a in std::env::args_os().skip(1) {
         match a.to_str() {
             Some("-c") | Some("--copy") => copy = true,
             Some("-h") | Some("--help") => {
                 println!(
-                    "Usage: vtrim [--copy] VIDEO\n\n\
+                    "Usage: vtrim [--copy] INPUT OUTPUT\n\n\
                      Space play/pause, Left/Right step a frame (Shift: 1 s), I/O set start/end,\n\
-                     Ctrl+W write the result to a new file, print its name and exit,\n\
-                     Ctrl+C exit without writing.\n\n\
+                     Ctrl+W write the result to OUTPUT and exit, Ctrl+C exit without writing.\n\
+                     The extension of OUTPUT decides the format.\n\n\
                      --copy   when not cropping, cut without re-encoding (fast and lossless,\n\
                      \x20        but the start snaps to a keyframe)"
                 );
                 return;
             }
-            _ => file = Some(PathBuf::from(a)),
+            _ => files.push(PathBuf::from(a)),
         }
     }
-    let Some(file) = file else { die("usage: vtrim [--copy] VIDEO") };
+    let [file, out] = <[PathBuf; 2]>::try_from(files).unwrap_or_else(|_| die(usage));
     if !file.is_file() {
         die(&format!("{}: no such file", file.display()));
+    }
+    if out.extension().is_none() {
+        die(&format!("{}: the output name needs an extension such as .mp4", out.display()));
+    }
+    if out.is_dir() {
+        die(&format!("{}: is a directory", out.display()));
+    }
+    if let (Ok(a), Ok(b)) = (file.canonicalize(), out.canonicalize()) {
+        if a == b {
+            die("input and output are the same file");
+        }
     }
     let info = Arc::new(probe(&file));
 
@@ -780,6 +787,7 @@ fn main() {
 
     let shared = Arc::new(Shared {
         info: info.clone(),
+        out,
         copy,
         outcome: Mutex::new(Outcome { start: 0.0, end: info.duration, crop: (info.w, info.h, 0, 0) }),
         audio: Mutex::new(None),

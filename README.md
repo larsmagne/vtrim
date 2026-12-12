@@ -4,12 +4,11 @@ A small video tool that does two things: cut off the start and end of a video,
 and optionally crop the picture.
 
 ```
-vtrim [--copy] VIDEO
+vtrim [--copy] INPUT OUTPUT
 ```
 
 A window opens with the video on top and a timeline below. Pick the range and
-the crop, press Ctrl+W, and the result is written to a new file whose name is
-printed on stdout.
+the crop, press Ctrl+W, and the result is written to OUTPUT.
 
 ## Building
 
@@ -43,7 +42,7 @@ is what will be kept, and the white line is the current position.
 | Left / Right       | Step one frame back / forward                       |
 | Shift + Left/Right | Step one second                                     |
 | I / O              | Set the start / end point at the current position   |
-| Ctrl+W             | Write the result, print its name, exit              |
+| Ctrl+W             | Write the result to OUTPUT and exit                 |
 | Ctrl+C             | Exit without writing (also works from the terminal) |
 
 Closing the window also exits without writing. Pressing Ctrl+C while the file
@@ -54,32 +53,36 @@ and its length, and the crop as `WIDTHxHEIGHT+X+Y` in video pixels.
 
 ## Output
 
-The result is written next to the original as `NAME-cut.EXT`. If that exists,
-`NAME-cut-2.EXT`, `NAME-cut-3.EXT` and so on are used; nothing is ever
-overwritten.
+The result is written to the output file given on the command line. If that
+file already exists it is replaced, but only once the write has succeeded: the
+data first goes to a temporary file in the same directory. Input and output
+must be different files.
 
-Only the file name goes to stdout, so the program can be used in scripts:
+Nothing is printed on stdout. Exit status is 0 if the file was written and 1
+otherwise, so the program can be used in scripts:
 
 ```
-mpv "$(vtrim holiday.mp4)"
+vtrim holiday.mp4 short.mp4 && mpv short.mp4
 ```
 
-Exit status is 0 if a file was written and 1 otherwise. ffmpeg's progress and
-any error messages go to stderr.
+ffmpeg's progress and any error messages go to stderr.
 
-By default the video is re-encoded so that the cuts land exactly on the chosen
-frames:
+The extension of the output name decides the format. By default the video is
+re-encoded so that the cuts land exactly on the chosen frames:
 
-| Input                             | Output                                   |
-| --------------------------------- | ---------------------------------------- |
-| `.mp4`, `.m4v`, `.mov`, `.mkv`    | same container, H.264 (CRF 18), audio copied |
-| `.webm`                           | `.webm`, VP9 (CRF 30) and Opus           |
-| anything else                     | `.mkv`, H.264 (CRF 18), audio copied     |
+| Output name                    | Video         | Audio                                   |
+| ------------------------------ | ------------- | --------------------------------------- |
+| `.mp4`, `.m4v`, `.mov`         | H.264, CRF 18 | copied if the input has the same extension, otherwise AAC |
+| `.mkv`                         | H.264, CRF 18 | copied                                  |
+| `.webm`                        | VP9, CRF 30   | Opus                                    |
+| anything else                  | ffmpeg's default for that format | ffmpeg's default     |
 
 With `--copy`, and only when the picture is not cropped, the streams are
 copied instead of re-encoded. That is fast and lossless, but the start of the
-result snaps to the nearest keyframe, so it can be off by a second or more.
-If nothing was trimmed or cropped, the file is always just copied.
+result snaps to the nearest keyframe, so it can be off by a second or more,
+and the output format has to be able to hold the input's codecs. If nothing
+was trimmed or cropped and input and output have the same extension, the file
+is always just copied.
 
 Only the first video stream is kept, together with all audio streams.
 Subtitles are dropped.
@@ -106,7 +109,7 @@ ffmpeg command-line tools. The window is drawn with
 - **Writing.** Ctrl+W runs one ffmpeg command, roughly
 
   ```
-  ffmpeg -ss START -to END -i VIDEO -vf crop=W:H:X:Y -c:v libx264 -crf 18 -c:a copy OUT
+  ffmpeg -ss START -to END -i INPUT -vf crop=W:H:X:Y -c:v libx264 -crf 18 -c:a copy OUTPUT
   ```
 
   with the parts that do not apply left out. The crop width and height are
