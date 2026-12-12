@@ -1,7 +1,7 @@
 # vtrim
 
-A small video tool that does two things: cut off the start and end of a video,
-and optionally crop the picture.
+A small video tool that cuts off the start and end of a video, and optionally
+crops and rotates the picture.
 
 ```
 vtrim [--copy] INPUT OUTPUT
@@ -30,6 +30,9 @@ removes everything that was built.
 corner or an edge to resize it, or drag inside it to move it. The area that
 will be cut away is darkened.
 
+**Rotate.** R turns the picture a quarter turn clockwise, Shift+R the other
+way. The crop rectangle turns with the picture.
+
 **Timeline.** The two yellow handles are the start and end points; drag them
 to trim. Click or drag anywhere else on the timeline to scrub. The blue part
 is what will be kept, and the white line is the current position.
@@ -42,6 +45,7 @@ is what will be kept, and the white line is the current position.
 | Left / Right       | Step one frame back / forward                       |
 | Shift + Left/Right | Step one second                                     |
 | I / O              | Set the start / end point at the current position   |
+| R                  | Rotate 90° clockwise (Shift+R: counter-clockwise)   |
 | Ctrl+W             | Write the result to OUTPUT and exit                 |
 | Ctrl+C             | Exit without writing (also works from the terminal) |
 
@@ -49,7 +53,8 @@ Closing the window also exits without writing. Pressing Ctrl+C while the file
 is being written cancels the write and removes the partial file.
 
 The line under the timeline shows the current position, the selected range
-and its length, and the crop as `WIDTHxHEIGHT+X+Y` in video pixels.
+and its length, the crop as `WIDTHxHEIGHT+X+Y` in video pixels, and the
+rotation.
 
 ## Output
 
@@ -77,11 +82,11 @@ re-encoded so that the cuts land exactly on the chosen frames:
 | `.webm`                        | VP9, CRF 30   | Opus                                    |
 | anything else                  | ffmpeg's default for that format | ffmpeg's default     |
 
-With `--copy`, and only when the picture is not cropped, the streams are
+With `--copy`, and only when the picture is neither cropped nor rotated, the streams are
 copied instead of re-encoded. That is fast and lossless, but the start of the
 result snaps to the nearest keyframe, so it can be off by a second or more,
 and the output format has to be able to hold the input's codecs. If nothing
-was trimmed or cropped and input and output have the same extension, the file
+was trimmed, cropped or rotated and input and output have the same extension, the file
 is always just copied.
 
 Only the first video stream is kept, together with all audio streams.
@@ -112,7 +117,8 @@ ffmpeg command-line tools. The window is drawn with
   ffmpeg -ss START -to END -i INPUT -vf crop=W:H:X:Y -c:v libx264 -crf 18 -c:a copy OUTPUT
   ```
 
-  with the parts that do not apply left out. The crop width and height are
+  with the parts that do not apply left out, and a `transpose` filter before
+  the crop if the picture was rotated. The crop width and height are
   rounded down to even numbers, as the encoders require.
 
 ## Limitations

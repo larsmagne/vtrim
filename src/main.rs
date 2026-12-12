@@ -5,6 +5,7 @@
 //!   Space        play / pause (plays the selected range)
 //!   Left/Right   step one frame (Shift: one second)
 //!   I / O        set start / end point at the current position
+//!   R            rotate 90 degrees clockwise (Shift: counter-clockwise)
 //!   Ctrl+W       write the result to OUTPUT and exit
 //!   Ctrl+C       exit without writing anything (in the window or the terminal);
 //!                closing the window does the same
@@ -43,7 +44,8 @@ struct Info {
 struct Outcome {
     start: f64,
     end: f64,
-    crop: (u32, u32, u32, u32), // w, h, x, y
+    rot: u8,                    // quarter turns clockwise
+    crop: (u32, u32, u32, u32), // w, h, x, y in the rotated picture
 }
 
 /// A child process that is killed when dropped.
@@ -166,6 +168,21 @@ fn probe(path: &Path) -> Info {
     Info { path: path.to_path_buf(), w, h, duration, fps, has_audio }
 }
 
+/// Video size after `rot` quarter turns.
+fn turned(w: u32, h: u32, rot: u8) -> (u32, u32) {
+    if rot % 2 == 1 { (h, w) } else { (w, h) }
+}
+
+/// ffmpeg filter for `rot` quarter turns clockwise.
+fn turn_filter(rot: u8) -> &'static str {
+    match rot % 4 {
+        1 => "transpose=clock",
+        2 => "hflip,vflip",
+        3 => "transpose=cclock",
+        _ => "",
+    }
+}
+
 fn fmt(t: f64) -> String {
     let ms = (t.max(0.0) * 1000.0).round() as u64;
     format!("{}:{:02}.{:03}", ms / 60000, ms / 1000 % 60, ms % 1000)
@@ -174,25 +191,27 @@ fn fmt(t: f64) -> String {
 // --- decoding thread -------------------------------------------------------
 
 enum Cmd {
-    Show(u64, f64), // decode a single frame at this time
-    Play(u64, f64), // decode continuously from this time
+    Show(u64, f64, u8), // decode a single frame at this time (generation, time, rotation)
+    Play(u64, f64, u8), // decode continuously from this time
     Stop,
 }
 
 enum Msg {
-    Frame { gen: u64, t: f64, data: Vec<u8> },
+    /// `still` marks a single frame decoded for scrubbing rather than playback.
+    Frame { gen: u64, t: f64, rot: u8, data: Vec<u8>, still: bool },
     Eof(u64),
 }
 
-fn decoder(info: &Info, dw: u32, dh: u32, t: f64, single: bool) -> Option<Proc> {
+fn decoder(info: &Info, dw: u32, dh: u32, t: f64, single: bool, rot: u8) -> Option<Proc> {
+    let turn = if rot % 4 == 0 { String::new() } else { format!(",{}", turn_filter(rot)) };
     let mut c = Command::new("ffmpeg");
     c.args(["-nostdin", "-loglevel", "error", "-ss", &format!("{t:.3}"), "-i"])
         .arg(&info.path)
         .args(["-an", "-sn"]);
     if single {
-        c.args(["-vf", &format!("scale={dw}:{dh}"), "-frames:v", "1"]);
+        c.args(["-vf", &format!("scale={dw}:{dh}{turn}"), "-frames:v", "1"]);
     } else {
-        c.args(["-vf", &format!("fps={},scale={dw}:{dh}", info.fps)]);
+        c.args(["-vf", &format!("fps={},scale={dw}:{dh}{turn}", info.fps)]);
     }
     c.args(["-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
         .stdin(Stdio::null())
@@ -240,11 +259,11 @@ fn worker(info: Arc<Info>, dw: u32, dh: u32, rx: Receiver<Cmd>, tx: SyncSender<M
         }
         match cmd {
             Cmd::Stop => {}
-            Cmd::Show(gen, t) => {
+            Cmd::Show(gen, t, rot) => {
                 // Near the very end there may be no frame at or after t: back off.
                 for back in [0.0, 2.0 / info.fps, 1.0] {
                     let t = (t - back).max(0.0);
-                    let Some(mut p) = decoder(&info, dw, dh, t, true) else { break };
+                    let Some(mut p) = decoder(&info, dw, dh, t, true, rot) else { break };
                     let mut data = vec![0u8; size];
                     let mut out = p.0.stdout.take().unwrap();
                     let ok = out.read_exact(&mut data).is_ok();
@@ -252,23 +271,30 @@ fn worker(info: Arc<Info>, dw: u32, dh: u32, rx: Receiver<Cmd>, tx: SyncSender<M
                     drop(p); // kill before closing the pipe, so ffmpeg does not complain
                     drop(out);
                     if ok {
-                        match push(Msg::Frame { gen, t, data }, &rx) {
-                            Err(None) => return,
-                            Err(c) => next = c,
-                            Ok(()) => {}
+                        // Deliver it even if a newer request is already waiting, so
+                        // the picture keeps updating while the user is dragging.
+                        let mut msg = Msg::Frame { gen, t, rot, data, still: true };
+                        loop {
+                            ctx.request_repaint();
+                            match tx.try_send(msg) {
+                                Ok(()) => break,
+                                Err(TrySendError::Full(m)) => msg = m,
+                                Err(TrySendError::Disconnected(_)) => return,
+                            }
+                            std::thread::sleep(Duration::from_millis(2));
                         }
                         break;
                     }
                 }
             }
-            Cmd::Play(gen, t0) => {
-                let Some(mut p) = decoder(&info, dw, dh, t0, false) else { continue };
+            Cmd::Play(gen, t0, rot) => {
+                let Some(mut p) = decoder(&info, dw, dh, t0, false, rot) else { continue };
                 let mut out = p.0.stdout.take().unwrap();
                 let mut i = 0u64;
                 loop {
                     let mut data = vec![0u8; size];
                     let msg = if out.read_exact(&mut data).is_ok() {
-                        Msg::Frame { gen, t: t0 + i as f64 / info.fps, data }
+                        Msg::Frame { gen, t: t0 + i as f64 / info.fps, rot, data, still: false }
                     } else {
                         Msg::Eof(gen)
                     };
@@ -301,13 +327,14 @@ struct App {
     frames: Receiver<Msg>,
     gen: u64,
     tex: Option<egui::TextureHandle>,
-    pending: Option<(f64, Vec<u8>)>,
+    pending: Option<(f64, Vec<u8>, bool)>, // time, pixels, is it for the current request
     pos: f64,
     start: f64,
     end: f64,
     playing: bool,
     clock: Option<(Instant, f64)>,
-    crop: [f32; 4], // x0, y0, x1, y1 in video pixels
+    rot: u8,        // quarter turns clockwise
+    crop: [f32; 4], // x0, y0, x1, y1 in pixels of the rotated video
     crop_drag: u8,
     tl_drag: u8,
     shared: Arc<Shared>,
@@ -322,7 +349,7 @@ impl App {
         self.pending = None;
         self.gen += 1;
         self.pos = t;
-        let _ = self.cmd.send(Cmd::Show(self.gen, t));
+        let _ = self.cmd.send(Cmd::Show(self.gen, t, self.rot));
     }
 
     fn pause(&mut self) {
@@ -342,7 +369,7 @@ impl App {
         self.pending = None;
         self.clock = None;
         self.playing = true;
-        let _ = self.cmd.send(Cmd::Play(self.gen, self.pos));
+        let _ = self.cmd.send(Cmd::Play(self.gen, self.pos, self.rot));
         *self.shared.audio.lock().unwrap() = None;
         if self.info.has_audio {
             *self.shared.audio.lock().unwrap() = Command::new("ffplay")
@@ -367,12 +394,25 @@ impl App {
         }
     }
 
+    /// Turn the picture by `turns` quarter turns clockwise, keeping the crop
+    /// rectangle on the same part of the picture.
+    fn rotate(&mut self, turns: u8) {
+        for _ in 0..turns {
+            let (_, h) = turned(self.info.w, self.info.h, self.rot);
+            let [x0, y0, x1, y1] = self.crop;
+            self.crop = [h as f32 - y1, x0, h as f32 - y0, x1];
+            self.rot = (self.rot + 1) % 4;
+        }
+        self.seek(self.pos);
+    }
+
     fn crop_pixels(&self) -> (u32, u32, u32, u32) {
         let [x0, y0, x1, y1] = self.crop;
         let (x, y) = (x0.round() as u32, y0.round() as u32);
-        let mut w = ((x1 - x0).round() as u32).min(self.info.w - x);
-        let mut h = ((y1 - y0).round() as u32).min(self.info.h - y);
-        if (w, h) != (self.info.w, self.info.h) {
+        let (vw, vh) = turned(self.info.w, self.info.h, self.rot);
+        let mut w = ((x1 - x0).round() as u32).min(vw - x);
+        let mut h = ((y1 - y0).round() as u32).min(vh - y);
+        if (w, h) != (vw, vh) {
             w -= w % 2; // encoders want even sizes
             h -= h % 2;
         }
@@ -381,7 +421,7 @@ impl App {
 
     fn publish(&self) {
         *self.shared.outcome.lock().unwrap() =
-            Outcome { start: self.start, end: self.end, crop: self.crop_pixels() };
+            Outcome { start: self.start, end: self.end, rot: self.rot, crop: self.crop_pixels() };
     }
 
     /// Take decoded frames from the worker and put the right one on screen.
@@ -390,7 +430,13 @@ impl App {
         loop {
             if self.pending.is_none() {
                 match self.frames.try_recv() {
-                    Ok(Msg::Frame { gen, t, data }) if gen == self.gen => self.pending = Some((t, data)),
+                    // Stills from superseded scrub requests are shown too (live
+                    // update while dragging) but do not move the position.
+                    Ok(Msg::Frame { gen, t, rot, data, still })
+                        if rot == self.rot && (gen == self.gen || (still && !self.playing)) =>
+                    {
+                        self.pending = Some((t, data, gen == self.gen))
+                    }
                     Ok(Msg::Eof(gen)) if gen == self.gen && self.playing => {
                         self.pause();
                         break;
@@ -399,7 +445,7 @@ impl App {
                     Err(_) => break,
                 }
             }
-            let t = self.pending.as_ref().unwrap().0;
+            let (t, current) = self.pending.as_ref().map(|p| (p.0, p.2)).unwrap();
             if self.playing {
                 let (since, from) = *self.clock.get_or_insert((Instant::now(), t));
                 let now = from + since.elapsed().as_secs_f64();
@@ -409,14 +455,17 @@ impl App {
                 }
             }
             latest = self.pending.take().map(|p| p.1);
-            self.pos = t;
+            if current {
+                self.pos = t;
+            }
             if self.playing && t >= self.end {
                 self.pause();
                 break;
             }
         }
         if let Some(data) = latest {
-            let img = egui::ColorImage::from_rgb([self.dw as usize, self.dh as usize], &data);
+            let (w, h) = turned(self.dw, self.dh, self.rot);
+            let img = egui::ColorImage::from_rgb([w as usize, h as usize], &data);
             match &mut self.tex {
                 Some(tex) => tex.set(img, egui::TextureOptions::LINEAR),
                 None => self.tex = Some(ctx.load_texture("video", img, egui::TextureOptions::LINEAR)),
@@ -441,6 +490,12 @@ impl App {
         }
         if key(Modifiers::NONE, Key::ArrowRight) {
             self.seek(self.pos + frame);
+        }
+        if key(Modifiers::SHIFT, Key::R) {
+            self.rotate(3);
+        }
+        if key(Modifiers::NONE, Key::R) {
+            self.rotate(1);
         }
         if key(Modifiers::NONE, Key::I) {
             self.start = self.pos.min(self.end - frame).max(0.0);
@@ -509,7 +564,8 @@ impl App {
         let avail = ui.available_rect_before_wrap();
         let resp = ui.allocate_rect(avail, Sense::click_and_drag());
         let inner = avail.shrink(14.0);
-        let (vw, vh) = (self.info.w as f32, self.info.h as f32);
+        let (vw, vh) = turned(self.info.w, self.info.h, self.rot);
+        let (vw, vh) = (vw as f32, vh as f32);
         let scale = (inner.width() / vw).min(inner.height() / vh).max(0.01);
         let vid = Rect::from_center_size(inner.center(), Vec2::new(vw * scale, vh * scale));
         let to_screen = |x: f32, y: f32| Pos2::new(vid.left() + x * scale, vid.top() + y * scale);
@@ -653,8 +709,8 @@ impl eframe::App for App {
             });
             let (w, h, x, y) = self.crop_pixels();
             ui.label(format!(
-                "{}    cut {} – {} ({})    crop {w}x{h}+{x}+{y}    Space: play   Left/Right: frame   I/O: mark   Ctrl+W: write and exit   Ctrl+C: quit",
-                fmt(self.pos), fmt(self.start), fmt(self.end), fmt(self.end - self.start),
+                "{}    cut {} – {} ({})    crop {w}x{h}+{x}+{y}    rot {}°    Space: play   Left/Right: frame   I/O: mark   R: rotate   Ctrl+W: write and exit   Ctrl+C: quit",
+                fmt(self.pos), fmt(self.start), fmt(self.end), fmt(self.end - self.start), self.rot as u32 * 90,
             ));
             ui.add_space(2.0);
         });
@@ -673,7 +729,8 @@ fn ext_of(p: &Path) -> String {
 
 fn export(info: &Info, o: &Outcome, out: &Path, copy: bool, aborted: &AtomicBool) {
     let (w, h, x, y) = o.crop;
-    let cropped = (w, h) != (info.w, info.h);
+    let cropped = (w, h) != turned(info.w, info.h, o.rot);
+    let changed = cropped || o.rot != 0; // the picture itself is modified
     let half_frame = 0.5 / info.fps;
     let (cut_start, cut_end) = (o.start > half_frame, o.end < info.duration - half_frame);
     let ext = ext_of(out);
@@ -688,12 +745,19 @@ fn export(info: &Info, o: &Outcome, out: &Path, copy: bool, aborted: &AtomicBool
         c.args(["-to", &format!("{:.3}", o.end)]);
     }
     c.arg("-i").arg(&info.path).args(["-map", "0:v:0", "-map", "0:a?"]);
-    let untouched = !cut_start && !cut_end && !cropped;
-    if (copy && !cropped) || (untouched && same_container) {
+    let untouched = !cut_start && !cut_end && !changed;
+    if (copy && !changed) || (untouched && same_container) {
         c.args(["-c", "copy"]);
     } else {
+        let mut filters = Vec::new();
+        if o.rot != 0 {
+            filters.push(turn_filter(o.rot).to_string());
+        }
         if cropped {
-            c.args(["-vf", &format!("crop={w}:{h}:{x}:{y}")]);
+            filters.push(format!("crop={w}:{h}:{x}:{y}"));
+        }
+        if changed {
+            c.args(["-vf", &filters.join(",")]);
         }
         // The output file's extension decides the format.
         match ext.as_str() {
@@ -753,6 +817,7 @@ fn main() {
                 println!(
                     "Usage: vtrim [--copy] INPUT OUTPUT\n\n\
                      Space play/pause, Left/Right step a frame (Shift: 1 s), I/O set start/end,\n\
+                     R rotate 90 degrees clockwise (Shift+R: counter-clockwise),\n\
                      Ctrl+W write the result to OUTPUT and exit, Ctrl+C exit without writing.\n\
                      The extension of OUTPUT decides the format.\n\n\
                      --copy   when not cropping, cut without re-encoding (fast and lossless,\n\
@@ -789,7 +854,7 @@ fn main() {
         info: info.clone(),
         out,
         copy,
-        outcome: Mutex::new(Outcome { start: 0.0, end: info.duration, crop: (info.w, info.h, 0, 0) }),
+        outcome: Mutex::new(Outcome { start: 0.0, end: info.duration, rot: 0, crop: (info.w, info.h, 0, 0) }),
         audio: Mutex::new(None),
         writing: AtomicBool::new(false),
         aborted: AtomicBool::new(false),
@@ -828,6 +893,7 @@ fn main() {
                 end: info2.duration,
                 playing: false,
                 clock: None,
+                rot: 0,
                 crop: [0.0, 0.0, info2.w as f32, info2.h as f32],
                 crop_drag: 0,
                 tl_drag: 0,
